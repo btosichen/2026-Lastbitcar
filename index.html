@@ -22,39 +22,178 @@
 </head>
 <body>
 <main class="app">
-  <header class="topbar"><div class="brand"><h1>LAST:BIT CONTROL</h1><p>Web Serial 遙控與即時測距</p></div><button id="connect" class="connect"><span class="status"><span id="dot" class="dot"></span><span id="connectText">連接 micro:bit</span></span></button></header>
-  <div id="unsupported" class="unsupported">此瀏覽器不支援 Web Serial，請使用桌面版 Chrome 或 Edge，並透過 HTTPS 或 localhost 開啟。</div>
+  <header class="topbar"><div class="brand"><h1>LAST:BIT CONTROL</h1><p>藍牙／USB 遙控與即時測距</p></div><label for="transport">連線方式</label><select id="transport"><option value="ble">藍牙直連</option><option value="usb">USB 橋接</option></select><button id="connect" class="connect"><span class="status"><span id="dot" class="dot"></span><span id="connectText">連接 micro:bit</span></span></button></header>
+  <div id="unsupported" class="unsupported">此瀏覽器不支援所選連線方式。請用桌面版 Chrome 或 Edge 開啟此 HTTPS 網頁。</div>
   <section class="grid">
     <article class="panel telemetry-panel"><h2>📡 超音波距離數據</h2><div class="distance"><div class="radar"><div class="reading"><strong id="distance">--</strong><small>公分 cm</small></div></div><div><div id="safety" class="safety">等待測距資料</div><p id="distanceHint" class="hint">連線後，小車每 200 ms 回傳一次距離。</p></div></div><canvas id="chart" class="chart"></canvas></article>
-    <article class="panel drive-panel"><h2>🕹️ 小車搖桿控制</h2><div class="drive-wrap"><div class="dpad"><button class="control up" data-cmd="A">▲<span class="key">W / ↑</span></button><button class="control left" data-cmd="C">◀<span class="key">A / ←</span></button><button id="stop" class="control stop" data-cmd="0">STOP<span class="key">Space</span></button><button class="control right" data-cmd="D">▶<span class="key">D / →</span></button><button class="control down" data-cmd="B">▼<span class="key">S / ↓</span></button></div><div class="speed"><label><span>速度</span><span>0–255</span></label><div id="speedValue" class="speed-value">255</div><input id="speed" type="range" min="0" max="255" value="255"><p class="hint">調整後送出速度指令。</p></div></div></article>
+    <article class="panel drive-panel"><h2>🕹️ 小車搖桿控制</h2><div class="drive-wrap"><div class="dpad"><button class="control up" data-cmd="A">▲<span class="key">W / ↑</span></button><button class="control left" data-cmd="C">◀<span class="key">A / ←</span></button><button id="stop" class="control stop" data-cmd="0">STOP<span class="key">Space</span></button><button class="control right" data-cmd="D">▶<span class="key">D / →</span></button><button class="control down" data-cmd="B">▼<span class="key">S / ↓</span></button></div><div class="speed"><label><span>速度</span><span>0–255</span></label><div id="speedValue" class="speed-value">120</div><input id="speed" type="range" min="0" max="255" value="120"><p class="hint">調整後送出速度指令。</p></div></div></article>
     <article class="panel" style="grid-column:1/-1"><h2>Robot arm</h2><div class="arms"><div class="arm"><h3>夾爪</h3><div class="pair"><button data-tap="N">夾緊</button><button data-tap="O">張開</button></div></div><div class="arm"><h3>俯仰</h3><div class="pair"><button data-tap="F">抬高</button><button data-tap="G">降低</button></div></div><div class="arm"><h3>左右旋轉</h3><div class="pair"><button data-tap="E">向左</button><button data-tap="H">向右</button></div></div></div></article>
     <article class="panel log"><h2>Connection</h2><div class="logline"><span>狀態：<b id="state">尚未連線</b></span><span>最後指令：<b id="lastCommand">—</b></span><span>最後資料：<b id="lastData">—</b></span></div></article>
   </section>
 </main>
 <script>
-  let port, reader, writer, reading = false;
+  let link;
+  let busy = false;
+  let drive = '';
+  let pending = 0;
+  let writeQueue = Promise.resolve();
+  const uart = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const uartSuffix = '-b5a3-f393-e0a9-e50e24dcca9e';
+  const encoder = new TextEncoder();
   const history = [];
   const $ = id => document.getElementById(id);
   const commandNames = {A:'前進',B:'後退',C:'左轉',D:'右轉',E:'手臂向左',F:'手臂抬高',G:'手臂降低',H:'手臂向右',I:'關燈',N:'夾緊',O:'張開','0':'停止'};
-  if (!('serial' in navigator)) { $('unsupported').classList.add('show'); $('connect').disabled = true; }
-  $('connect').addEventListener('click', async () => port ? disconnect() : connect());
-  async function connect(){
-    try{port=await navigator.serial.requestPort();await port.open({baudRate:115200});writer=port.writable.getWriter();setConnected(true);readLoop();}
-    catch(e){$('state').textContent='連線失敗：'+e.message;port=null;}
+
+  function updateConnection(message) {
+    const supported = $('transport').value === 'ble' ? !!navigator.bluetooth : !!navigator.serial;
+    $('unsupported').classList.toggle('show', !supported);
+    $('connect').disabled = busy || !supported;
+    $('transport').disabled = busy || !!link;
+    $('dot').classList.toggle('on', !!link);
+    $('connectText').textContent = link ? '中斷連線' : '連接 micro:bit';
+    if (message !== undefined) $('state').textContent = message;
   }
-  async function disconnect(){
-    try{reading=false;if(reader){await reader.cancel();reader.releaseLock();reader=null}if(writer){writer.releaseLock();writer=null}await port.close()}catch(e){}port=null;setConnected(false);
+
+  function clearConnection(connection, message) {
+    if (link !== connection) return;
+    link = undefined;
+    drive = '';
+    held.clear();
+    updateConnection(message);
   }
-  function setConnected(on){$('dot').classList.toggle('on',on);$('connectText').textContent=on?'中斷連線':'連接 micro:bit';$('state').textContent=on?'已連接 USB 橋接器':'尚未連線'}
-  async function send(cmd){
-    $('lastCommand').textContent=(commandNames[cmd]||cmd)+' ('+cmd+')';document.querySelectorAll('[data-cmd]').forEach(b=>b.classList.toggle('active',b.dataset.cmd===cmd));
-    if(!writer)return;try{await writer.write(new TextEncoder().encode(cmd+'\n'))}catch(e){$('state').textContent='傳送失敗'}
+
+  function readData(connection, bytes) {
+    connection.buffer += connection.decoder.decode(bytes, {stream:true});
+    const lines = connection.buffer.split(/\r?\n/);
+    connection.buffer = lines.pop();
+    for (const line of lines) handleLine(line.trim());
   }
-  async function readLoop(){
-    reading=true;const decoder=new TextDecoder();let buffer='';reader=port.readable.getReader();
-    try{while(reading){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});const lines=buffer.split(/\r?\n/);buffer=lines.pop();for(const line of lines)handleLine(line.trim())}}
-    catch(e){if(reading)$('state').textContent='讀取中斷：'+e.message}
+
+  async function connectBluetooth(connection) {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{namePrefix:'BBC micro:bit'}, {namePrefix:'micro:bit'}, {services:[uart]}],
+      optionalServices:[uart]
+    });
+    connection.close = () => device.gatt.disconnect();
+    device.addEventListener('gattserverdisconnected', () => {
+      connection.lost = true;
+      clearConnection(connection, '藍牙已中斷');
+    }, {once:true});
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(uart);
+    const characteristics = await service.getCharacteristics();
+    const isWritable = item => item.properties.write || item.properties.writeWithoutResponse;
+    const rx = characteristics.find(item => item.uuid === '6e400003' + uartSuffix && isWritable(item))
+      || characteristics.find(isWritable);
+    if (!rx) throw new Error('找不到 UART 寫入通道，請確認車端已燒錄藍牙版');
+    connection.write = bytes => rx.properties.write
+      ? rx.writeValueWithResponse(bytes) : rx.writeValueWithoutResponse(bytes);
+    const tx = characteristics.find(item => item.properties.notify || item.properties.indicate);
+    if (tx) {
+      tx.addEventListener('characteristicvaluechanged', event => readData(connection, event.target.value));
+      await tx.startNotifications();
+    }
   }
+
+  async function connectUsb(connection) {
+    const port = await navigator.serial.requestPort();
+    await port.open({baudRate:115200});
+    const writer = port.writable.getWriter();
+    const reader = port.readable.getReader();
+    connection.write = bytes => writer.write(bytes);
+    connection.close = async () => {
+      connection.closing = true;
+      try { await reader.cancel(); } finally {
+        await readTask;
+        writer.releaseLock();
+        await port.close();
+      }
+    };
+    const readTask = (async () => {
+      try {
+        while (!connection.closing) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          readData(connection, value);
+        }
+      } catch (error) {
+        connection.lost = true;
+      } finally {
+        reader.releaseLock();
+      }
+      if (!connection.closing) {
+        connection.lost = true;
+        clearConnection(connection, 'USB 已中斷');
+        writer.releaseLock();
+        await port.close().catch(() => {});
+      }
+    })();
+  }
+
+  $('transport').addEventListener('change', () => updateConnection('尚未連線'));
+  $('connect').addEventListener('click', async () => {
+    busy = true;
+    updateConnection();
+    if (link) {
+      const connection = link;
+      try {
+        await send('0');
+        await connection.close();
+      } catch (error) {
+        $('lastData').textContent = error.message;
+      } finally {
+        clearConnection(connection, '尚未連線');
+      }
+    } else {
+      const mode = $('transport').value;
+      const connection = {mode, decoder:new TextDecoder(), buffer:''};
+      try {
+        await (mode === 'ble' ? connectBluetooth(connection) : connectUsb(connection));
+        if (connection.lost) throw new Error('裝置已中斷');
+        link = connection;
+        updateConnection(mode === 'ble' ? '已連線 · 藍牙 UART' : '已連線 · USB 橋接');
+        if (mode === 'ble') await send('V' + $('speed').value);
+      } catch (error) {
+        try { await connection.close?.(); } catch {}
+        updateConnection(error.name === 'NotFoundError'
+          ? '未選擇裝置，或搜尋不到 micro:bit'
+          : '連線失敗：' + error.message);
+      }
+    }
+    busy = false;
+    updateConnection();
+  });
+
+  function queueCommand(cmd) {
+    const connection = link;
+    if (!connection) return Promise.resolve();
+    pending++;
+    writeQueue = writeQueue.then(async () => {
+      if (link !== connection) return;
+      try {
+        await connection.write(encoder.encode(cmd + '\n'));
+      } catch (error) {
+        drive = '';
+        $('state').textContent = '指令傳送失敗：' + error.message;
+      }
+    }).finally(() => { pending--; });
+    return writeQueue;
+  }
+
+  function send(cmd) {
+    if (/^[A-D]$/.test(cmd)) {
+      if (!link || busy) return Promise.resolve();
+      drive = cmd;
+    }
+    if (cmd === '0') drive = '';
+    $('lastCommand').textContent = (commandNames[cmd] || cmd) + ' (' + cmd + ')';
+    document.querySelectorAll('[data-cmd]').forEach(btn => btn.classList.toggle('active', btn.dataset.cmd === cmd));
+    return queueCommand(cmd);
+  }
+
+  setInterval(() => {
+    if (link?.mode === 'ble' && drive && !pending && !busy) queueCommand(drive);
+  }, 120);
   function handleLine(line){if(!line)return;$('lastData').textContent=line;if(line.startsWith('DIST:')){const cm=Number(line.slice(5));if(Number.isFinite(cm))updateDistance(cm)}}
   function updateDistance(cm){
     $('distance').textContent=Math.round(cm);let text='距離安全',cls='safe';if(cm<15){text='危險：距離過近';cls='danger'}else if(cm<30){text='注意前方障礙物';cls='warn'}$('safety').textContent=text;$('safety').className='safety '+cls;history.push(Math.min(cm,200));if(history.length>60)history.shift();drawChart();
@@ -63,7 +202,9 @@
   document.querySelectorAll('[data-cmd]').forEach(btn=>{btn.addEventListener('pointerdown',e=>{e.preventDefault();btn.setPointerCapture(e.pointerId);send(btn.dataset.cmd)});['pointerup','pointercancel','lostpointercapture'].forEach(ev=>btn.addEventListener(ev,()=>{if(btn.dataset.cmd!=='0')send('0')}))});
   document.querySelectorAll('[data-tap]').forEach(btn=>btn.addEventListener('click',()=>send(btn.dataset.tap)));
   const keys={w:'A',arrowup:'A',s:'B',arrowdown:'B',a:'C',arrowleft:'C',d:'D',arrowright:'D',' ':'0'};
-  addEventListener('keydown',e=>{const k=e.key.toLowerCase(),cmd=keys[k];if(cmd&&!held.has(k)){e.preventDefault();held.add(k);send(cmd)}});addEventListener('keyup',e=>{const k=e.key.toLowerCase();if(keys[k]){e.preventDefault();held.delete(k);if(keys[k]!=='0')send('0')}});addEventListener('blur',()=>send('0'));
+  addEventListener('keydown',e=>{const k=e.key.toLowerCase(),cmd=keys[k];if(cmd&&!held.has(k)){e.preventDefault();held.add(k);send(cmd)}});addEventListener('keyup',e=>{const k=e.key.toLowerCase();if(keys[k]){e.preventDefault();held.delete(k);if(keys[k]!=='0')send('0')}});addEventListener('blur',()=>{held.clear();send('0')});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){held.clear();send('0')}});
+  updateConnection();
   $('speed').addEventListener('input',e=>$('speedValue').textContent=e.target.value);$('speed').addEventListener('change',e=>send('V'+e.target.value));
   function drawChart(){const c=$('chart'),dpr=devicePixelRatio||1,r=c.getBoundingClientRect();c.width=r.width*dpr;c.height=r.height*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);x.clearRect(0,0,r.width,r.height);x.strokeStyle='#159fc4';x.lineWidth=3;x.beginPath();history.forEach((v,i)=>{const px=i*Math.max(1,r.width/59),py=r.height-(v/200)*(r.height-12)-6;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()}
   addEventListener('resize',drawChart);drawChart();
