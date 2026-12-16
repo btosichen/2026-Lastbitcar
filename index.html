@@ -27,8 +27,8 @@
   <section class="grid">
     <article class="panel telemetry-panel"><h2>📡 超音波距離數據</h2><div class="distance"><div class="radar"><div class="reading"><strong id="distance">--</strong><small>公分 cm</small></div></div><div><div id="safety" class="safety">等待測距資料</div><p id="distanceHint" class="hint">連線後，小車每 200 ms 回傳一次距離。</p></div></div><canvas id="chart" class="chart"></canvas></article>
     <article class="panel drive-panel"><h2>🕹️ 小車搖桿控制</h2><div class="drive-wrap"><div class="dpad"><button class="control up" data-cmd="A">▲<span class="key">W / ↑</span></button><button class="control left" data-cmd="C">◀<span class="key">A / ←</span></button><button id="stop" class="control stop" data-cmd="0">STOP<span class="key">Space</span></button><button class="control right" data-cmd="D">▶<span class="key">D / →</span></button><button class="control down" data-cmd="B">▼<span class="key">S / ↓</span></button></div><div class="speed"><label><span>速度</span><span>0–255</span></label><div id="speedValue" class="speed-value">120</div><input id="speed" type="range" min="0" max="255" value="120"><p class="hint">調整後送出速度指令。</p></div></div></article>
-    <article class="panel" style="grid-column:1/-1"><h2>Robot arm</h2><div class="arms"><div class="arm"><h3>夾爪</h3><div class="pair"><button data-tap="N">夾緊</button><button data-tap="O">張開</button></div></div><div class="arm"><h3>俯仰</h3><div class="pair"><button data-tap="F">抬高</button><button data-tap="G">降低</button></div></div><div class="arm"><h3>左右旋轉</h3><div class="pair"><button data-tap="E">向左</button><button data-tap="H">向右</button></div></div></div></article>
-    <article class="panel log"><h2>Connection</h2><div class="logline"><span>狀態：<b id="state">尚未連線</b></span><span>最後指令：<b id="lastCommand">—</b></span><span>最後資料：<b id="lastData">—</b></span></div></article>
+    <article class="panel" style="grid-column:1/-1"><h2>🦾 機械手臂</h2><div class="arms"><div class="arm"><h3>夾爪</h3><div class="pair"><button data-tap="N">夾緊</button><button data-tap="O">張開</button></div></div><div class="arm"><h3>俯仰</h3><div class="pair"><button data-tap="F">抬高</button><button data-tap="G">降低</button></div></div><div class="arm"><h3>左右旋轉</h3><div class="pair"><button data-tap="E">向左</button><button data-tap="H">向右</button></div></div></div><div class="pair" style="margin-top:12px;grid-template-columns:1fr"><button data-tap="I">💡 關燈</button></div></article>
+    <article class="panel log"><h2>連線狀態</h2><div class="logline"><span>狀態：<b id="state">尚未連線</b></span><span>最後指令：<b id="lastCommand">—</b></span><span>最後資料：<b id="lastData">—</b></span></div></article>
   </section>
 </main>
 <script>
@@ -45,7 +45,11 @@
   const commandNames = {A:'前進',B:'後退',C:'左轉',D:'右轉',E:'手臂向左',F:'手臂抬高',G:'手臂降低',H:'手臂向右',I:'關燈',N:'夾緊',O:'張開','0':'停止'};
 
   function updateConnection(message) {
-    const supported = $('transport').value === 'ble' ? !!navigator.bluetooth : !!navigator.serial;
+    const secure = window.isSecureContext;
+    const supported = secure && ($('transport').value === 'ble' ? !!navigator.bluetooth : !!navigator.serial);
+    $('unsupported').textContent = !secure
+      ? '目前網頁不是在 HTTPS 或 localhost 開啟，瀏覽器會停用藍牙／USB。請放到 GitHub Pages，或用 localhost 開啟。'
+      : '此瀏覽器不支援所選連線方式。請用電腦版 Chrome 或 Edge 開啟（iPhone/iPad 與 Firefox 都不支援）。';
     $('unsupported').classList.toggle('show', !supported);
     $('connect').disabled = busy || !supported;
     $('transport').disabled = busy || !!link;
@@ -152,7 +156,7 @@
         if (connection.lost) throw new Error('裝置已中斷');
         link = connection;
         updateConnection(mode === 'ble' ? '已連線 · 藍牙 UART' : '已連線 · USB 橋接');
-        if (mode === 'ble') await send('V' + $('speed').value);
+        await send('V' + $('speed').value);
       } catch (error) {
         try { await connection.close?.(); } catch {}
         updateConnection(error.name === 'NotFoundError'
@@ -192,7 +196,7 @@
   }
 
   setInterval(() => {
-    if (link?.mode === 'ble' && drive && !pending && !busy) queueCommand(drive);
+    if (link && drive && !pending && !busy) queueCommand(drive);
   }, 120);
   function handleLine(line){if(!line)return;$('lastData').textContent=line;if(line.startsWith('DIST:')){const cm=Number(line.slice(5));if(Number.isFinite(cm))updateDistance(cm)}}
   function updateDistance(cm){
